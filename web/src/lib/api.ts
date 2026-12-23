@@ -35,6 +35,10 @@ export const api = {
   get: <T>(path: string) => request<T>(path),
   post: <T>(path: string, body?: unknown) =>
     request<T>(path, { method: 'POST', body: body ? JSON.stringify(body) : undefined }),
+  patch: <T>(path: string, body?: unknown) =>
+    request<T>(path, { method: 'PATCH', body: body ? JSON.stringify(body) : undefined }),
+  put: <T>(path: string, body?: unknown) =>
+    request<T>(path, { method: 'PUT', body: body ? JSON.stringify(body) : undefined }),
   del: <T>(path: string) => request<T>(path, { method: 'DELETE' }),
 };
 
@@ -62,7 +66,30 @@ export interface Transaction {
   merchantName: string | null;
   category: string | null;
   pending: boolean;
+  reimbursable: boolean;
+  reimbursableShareCents: number;
+  countAsIncome: boolean;
+  // Whether each toggle has any effect on this row — computed server-side by
+  // spendingRules so the frontend doesn't duplicate those rules.
+  canCountAsIncome: boolean;
+  canBeReimbursable: boolean;
   account: { name: string; mask: string | null };
+}
+
+export interface SpendingCapSettings {
+  capCents: number;
+  accountIds: string[];
+}
+
+export interface SpendingCap extends SpendingCapSettings {
+  monthLabel: string;
+  spentCents: number;
+  remainingCents: number;
+  remainingDays: number;
+  remainingPerDayCents: number;
+  projectedCents: number;
+  status: 'green' | 'yellow' | 'red';
+  priorMonths: { label: string; spentCents: number }[];
 }
 
 export interface AmountBucket {
@@ -74,8 +101,35 @@ export interface AmountBucket {
 }
 
 export interface Summary {
+  payroll: number;
+  interestAndBonuses: number;
+  giftsAndOneTime: number;
+  paybacks: number;
+  regularIncome: number;
+  totalIncome: number;
+  cardSpent: number;
+  nonCardSpending: number;
+  netRent: number;
   totalSpent: number;
+  regularIncomeMinusSpent: number;
   byCategory: { category: string; amount: number }[];
+}
+
+export interface ManualAccount {
+  id: string;
+  name: string;
+  type: string;
+  balanceCents: number;
+  isLiability: boolean;
+  updatedAt: string;
+  createdAt: string;
+}
+
+export interface SyncResult {
+  results: Record<string, unknown>;
+  // Institution names (or a fallback label) for banks whose balance refresh
+  // failed during this sync — transactions still synced normally.
+  balanceErrors: string[];
 }
 
 export interface PlaidItem {

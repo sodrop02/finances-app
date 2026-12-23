@@ -12,6 +12,11 @@ const schema = z.object({
   // base64-encoded 32 bytes
   ENCRYPTION_KEY: z.string().min(1),
 
+  // Roommate's name as it appears in Zelle transaction names, e.g. the X in
+  // "Zelle® Payment from X". Optional — never put the actual name here or in
+  // any other source file; it's read at runtime from the gitignored .env.
+  ROOMMATE_NAME: z.string().min(1).optional(),
+
   PORT: z.coerce.number().default(4000),
   DATABASE_URL: z.string().min(1),
   WEB_ORIGIN: z.string().url().default('http://localhost:5173'),

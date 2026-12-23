@@ -77,7 +77,7 @@ export async function plaidRoutes(app: FastifyInstance) {
       },
     });
 
-    const result = await syncItem(item.id);
+    const result = await syncItem(item.id, { liveBalance: true });
     return { item_id: item.id, ...result };
   });
 
@@ -93,9 +93,19 @@ export async function plaidRoutes(app: FastifyInstance) {
     return { ok: true, ...result };
   });
 
-  // Manual "refresh now" button.
+  // Manual "refresh now" button — worth the live (billed) balance check.
+  // Names which bank's balance (if any) failed to refresh, so the frontend
+  // doesn't have to silently drop that half of the result.
   app.post('/api/plaid/sync', { preHandler: requireAuth }, async () => {
-    return syncAll();
+    const results = await syncAll({ liveBalance: true });
+    const items = await prisma.item.findMany({ select: { id: true, institution: true } });
+    const institutionById = new Map(items.map((i) => [i.id, i.institution]));
+
+    const balanceErrors = Object.entries(results)
+      .filter(([, r]) => r !== null && typeof r === 'object' && 'balanceError' in r)
+      .map(([itemId]) => institutionById.get(itemId) ?? 'a connected bank');
+
+    return { results, balanceErrors };
   });
 
   // List connected institutions.

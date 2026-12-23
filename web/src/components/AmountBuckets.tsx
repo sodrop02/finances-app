@@ -24,8 +24,8 @@ const COLORS = {
 const BAR_AREA = 64; // px height of the plot band
 
 /**
- * Distribution of (non-pending, outflow) transactions by amount range, over
- * whatever filters the transaction list is currently using.
+ * Distribution of outflow transactions (pending or posted) by amount range,
+ * over whatever filters the transaction list is currently using.
  *  - blue bar  = number of transactions in the range
  *  - green bar = total dollars in the range
  * Clicking a column toggles that range into/out of the selection (multiple
@@ -93,7 +93,7 @@ export function AmountBuckets({
             </Box>{' '}
             total
             {hasSelection && (
-              <> in {selected.length-1} selected range{selected.length === 1 ? '' : 's'}</>
+              <> in {selected.length} selected range{selected.length === 1 ? '' : 's'}</>
             )}
           </>
         )}

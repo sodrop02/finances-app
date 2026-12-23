@@ -36,6 +36,9 @@ model Account {
   currentBalance   Int? // minor units (cents)
   availableBalance Int?
   isoCurrencyCode  String?
+  // When the balance fields were last written, live or cached. A sync never
+  // rewrites them again within 24h of this — see syncAccounts in sync.ts.
+  balanceUpdatedAt DateTime?
   createdAt        DateTime      @default(now())
   updatedAt        DateTime      @updatedAt
   transactions     Transaction[]
@@ -58,11 +61,30 @@ model Transaction {
   categoryDetailed String?
   paymentChannel  String?
   pending         Boolean  @default(false)
+  // "Friends are paying me back" toggle. New columns, never touched by the
+  // sync upsert's `update: data`, so they survive re-syncs of this row.
+  reimbursable           Boolean  @default(false)
+  reimbursableShareCents Int      @default(0) // only this amount counts as my spend when reimbursable
+  // Force an inflow that wouldn't otherwise count (e.g. a Zelle/Venmo
+  // payment that's real income, not a payback) into the income total.
+  countAsIncome   Boolean  @default(false)
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
 
   @@index([date])
   @@index([accountId])
+}
+
+// Balances the user tracks by hand (nothing Plaid-linked covers them, e.g.
+// an HSA). Included in net worth alongside synced Account balances.
+model ManualAccount {
+  id          String   @id @default(cuid())
+  name        String
+  type        String
+  balanceCents Int
+  isLiability Boolean  @default(false)
+  updatedAt   DateTime @updatedAt
+  createdAt   DateTime @default(now())
 }
 
 // Key-value store for small bits of app state (e.g. last sync time).
