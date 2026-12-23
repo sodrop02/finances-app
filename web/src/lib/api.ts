@@ -125,6 +125,13 @@ export interface ManualAccount {
   createdAt: string;
 }
 
+export interface SyncResult {
+  results: Record<string, unknown>;
+  // Institution names (or a fallback label) for banks whose balance refresh
+  // failed during this sync — transactions still synced normally.
+  balanceErrors: string[];
+}
+
 export interface PlaidItem {
   id: string;
   institution: string | null;

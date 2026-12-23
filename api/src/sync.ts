@@ -78,9 +78,13 @@ async function accountRowId(plaidAccountId: string, itemId: string): Promise<str
   return acc?.id ?? null;
 }
 
-export async function upsertTransaction(txn: PlaidTransaction, itemId: string) {
+/** Stores one transaction and reports whether it actually landed. Returns
+ * false if the account it belongs to doesn't exist yet (e.g. syncAccounts
+ * failed outright on a brand-new bank) — the caller must not advance the
+ * sync cursor past a row that couldn't be stored, or it's lost for good. */
+export async function upsertTransaction(txn: PlaidTransaction, itemId: string): Promise<boolean> {
   const accId = await accountRowId(txn.account_id, itemId);
-  if (!accId) return; // account not seen yet; syncAccounts runs first so this is rare
+  if (!accId) return false; // account not seen yet; syncAccounts runs first so this is rare
 
   const data = {
     itemId,
@@ -117,6 +121,7 @@ export async function upsertTransaction(txn: PlaidTransaction, itemId: string) {
     create: { plaidTxnId: txn.transaction_id, ...data, ...carried },
     update: data,
   });
+  return true;
 }
 
 /**
@@ -145,13 +150,36 @@ export async function syncTransactions(itemId: string) {
     cursor = data.next_cursor;
   }
 
-  for (const txn of [...added, ...modified]) {
-    await upsertTransaction(txn, itemId);
+  let storedAdded = 0;
+  let missingAccount = 0;
+  for (const txn of added) {
+    if (await upsertTransaction(txn, itemId)) storedAdded++;
+    else missingAccount++;
+  }
+  let storedModified = 0;
+  for (const txn of modified) {
+    if (await upsertTransaction(txn, itemId)) storedModified++;
+    else missingAccount++;
   }
   if (removed.length) {
     await prisma.transaction.deleteMany({
       where: { plaidTxnId: { in: removed.map((r) => r.transaction_id!) } },
     });
+  }
+
+  // A row whose account doesn't exist yet couldn't be stored. Plaid's sync
+  // cursor only ever moves forward — advancing it past that row anyway
+  // would drop it for good, since the next sync would no longer see it in
+  // the delta. Leave the cursor where it was instead, so the exact same
+  // rows come back (stored ones upsert harmlessly again) once the account
+  // exists.
+  if (missingAccount > 0) {
+    return {
+      added: storedAdded,
+      modified: storedModified,
+      removed: removed.length,
+      transactionsError: { error: `${missingAccount} transaction(s) skipped: account not synced yet` },
+    };
   }
 
   await prisma.item.update({
@@ -165,7 +193,7 @@ export async function syncTransactions(itemId: string) {
     update: { value: new Date().toISOString() },
   });
 
-  return { added: added.length, modified: modified.length, removed: removed.length };
+  return { added: storedAdded, modified: storedModified, removed: removed.length };
 }
 
 /**
@@ -176,13 +204,29 @@ export async function syncTransactions(itemId: string) {
  * newly-linked banks; omit it for routine/background syncs.
  */
 export async function syncItem(itemId: string, options: { liveBalance?: boolean } = {}) {
+  const mode: 'live' | 'cached' = options.liveBalance ? 'live' : 'cached';
   let balanceError: { error: string; error_code?: string; error_type?: string } | undefined;
   try {
-    await syncAccounts(itemId, options.liveBalance ? 'live' : 'cached');
+    await syncAccounts(itemId, mode);
   } catch (err) {
     balanceError = describeError(err);
     if (balanceError.error_code === 'ITEM_LOGIN_REQUIRED') {
       await prisma.item.update({ where: { id: itemId }, data: { status: 'login_required' } });
+    }
+    // The live balance call failed — fall back to the free/cached endpoint
+    // so account rows still get created for a brand-new bank. Transactions
+    // below would otherwise have nowhere to attach to and get silently
+    // skipped. (shouldSkipBalanceUpdate still protects a balance written
+    // within the last 24h.) Skip the fallback on ITEM_LOGIN_REQUIRED — the
+    // same bad access token would just fail it again.
+    if (mode === 'live' && balanceError.error_code !== 'ITEM_LOGIN_REQUIRED') {
+      try {
+        await syncAccounts(itemId, 'cached');
+      } catch {
+        // Both calls failed. Account rows may still be missing; syncTransactions
+        // below detects that itself and refuses to advance the cursor, so
+        // nothing is lost — the original (live) error above is still reported.
+      }
     }
   }
   const result = await syncTransactions(itemId);

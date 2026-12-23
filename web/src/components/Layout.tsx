@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import AppBar from '@mui/material/AppBar';
 import Toolbar from '@mui/material/Toolbar';
@@ -11,6 +12,8 @@ import Tab from '@mui/material/Tab';
 import TextField from '@mui/material/TextField';
 import MenuItem from '@mui/material/MenuItem';
 import ListSubheader from '@mui/material/ListSubheader';
+import Snackbar from '@mui/material/Snackbar';
+import Alert from '@mui/material/Alert';
 import { useSync, useLogout } from '../lib/queries';
 import {
   ROLLING_DAY_OPTIONS,
@@ -39,6 +42,7 @@ export function Layout({ children }: { children: ReactNode }) {
   const location = useLocation();
   const navigate = useNavigate();
   const sync = useSync();
+  const [balanceErrors, setBalanceErrors] = useState<string[]>([]);
   const logout = useLogout();
   const { range, setRange } = useHistoryRange();
   const months = recentMonths(12);
@@ -59,7 +63,14 @@ export function Layout({ children }: { children: ReactNode }) {
           <Typography variant="h6" sx={{ flexGrow: 1, fontWeight: 700 }}>
             💸 Finances
           </Typography>
-          <Button onClick={() => sync.mutate()} disabled={sync.isPending}>
+          <Button
+            onClick={() =>
+              sync.mutate(undefined, {
+                onSuccess: (data) => setBalanceErrors(data.balanceErrors),
+              })
+            }
+            disabled={sync.isPending}
+          >
             {sync.isPending ? 'Syncing…' : 'Sync now'}
           </Button>
           <Button color="inherit" onClick={() => logout.mutate()}>
@@ -107,6 +118,15 @@ export function Layout({ children }: { children: ReactNode }) {
       <Container maxWidth="lg" sx={{ py: 4 }}>
         {children}
       </Container>
+      <Snackbar
+        open={balanceErrors.length > 0}
+        autoHideDuration={6000}
+        onClose={() => setBalanceErrors([])}
+      >
+        <Alert severity="warning" onClose={() => setBalanceErrors([])} sx={{ width: '100%' }}>
+          Couldn't refresh the balance for: {balanceErrors.join(', ')}
+        </Alert>
+      </Snackbar>
     </Box>
   );
 }

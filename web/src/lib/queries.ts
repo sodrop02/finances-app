@@ -8,6 +8,7 @@ import {
   type Summary,
   type SpendingCap,
   type SpendingCapSettings,
+  type SyncResult,
   type Transaction,
 } from './api';
 
@@ -155,7 +156,7 @@ export function useRelinkComplete() {
 export function useSync() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: () => api.post('/api/plaid/sync'),
+    mutationFn: () => api.post<SyncResult>('/api/plaid/sync'),
     onSuccess: () => qc.invalidateQueries(),
   });
 }

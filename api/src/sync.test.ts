@@ -245,4 +245,148 @@ describe('syncItem', () => {
     expect(accountsBalanceGet).toHaveBeenCalled();
     expect(accountsGet).not.toHaveBeenCalled();
   });
+
+  it('does not bother falling back to cached balance on ITEM_LOGIN_REQUIRED — the token is bad either way', async () => {
+    const err = Object.assign(new Error('bad login'), {
+      isAxiosError: true,
+      response: { data: { error_code: 'ITEM_LOGIN_REQUIRED', error_message: 'bad login' } },
+    });
+    accountsBalanceGet.mockRejectedValue(err);
+    await syncItem('item_1', { liveBalance: true });
+    expect(accountsGet).not.toHaveBeenCalled();
+  });
+});
+
+describe('syncItem — a failed live balance check must not lose transactions', () => {
+  const plaidAccount = {
+    account_id: 'acc_plaid_1',
+    name: 'Checking',
+    official_name: null,
+    mask: '1234',
+    type: 'depository',
+    subtype: 'checking',
+    balances: { current: 100, available: 100, iso_currency_code: 'USD' },
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    itemFindUniqueOrThrow.mockResolvedValue({ id: 'item_1', accessToken: 'enc', cursor: null });
+  });
+
+  it('falls back to the cached balance endpoint on a new bank, so its transactions are still stored', async () => {
+    accountsBalanceGet.mockRejectedValue(new Error('live balance boom'));
+    accountsGet.mockResolvedValue({ data: { accounts: [plaidAccount] } });
+    // the fallback call creates the account row; findUnique now sees it
+    accountFindUnique.mockResolvedValue({ id: 'acc_row_1', balanceUpdatedAt: null });
+    transactionsSync.mockResolvedValue({
+      data: {
+        added: [plaidTxn({ transaction_id: 'txn_new' })],
+        modified: [],
+        removed: [],
+        has_more: false,
+        next_cursor: 'cursor_1',
+      },
+    });
+
+    const result = (await syncItem('item_1', { liveBalance: true })) as {
+      added: number;
+      modified: number;
+      removed: number;
+      balanceError?: { error: string };
+    };
+
+    expect(accountsBalanceGet).toHaveBeenCalled();
+    expect(accountsGet).toHaveBeenCalled(); // the fallback
+    expect(accountUpsert).toHaveBeenCalled(); // account row created via the fallback
+    expect(txnUpsert).toHaveBeenCalled(); // transaction actually stored
+    expect(result).toMatchObject({ added: 1, modified: 0, removed: 0 });
+    expect(result.balanceError?.error).toBe('live balance boom'); // original error still reported
+    expect(itemUpdate).toHaveBeenCalledWith({ where: { id: 'item_1' }, data: { cursor: 'cursor_1' } });
+  });
+
+  it('does not save the cursor when both account calls fail, so a later successful sync stores everything', async () => {
+    accountsBalanceGet.mockRejectedValue(new Error('live balance boom'));
+    accountsGet.mockRejectedValue(new Error('cached balance also boom'));
+    accountFindUnique.mockResolvedValue(null); // no account row exists anywhere
+    transactionsSync.mockResolvedValue({
+      data: {
+        added: [plaidTxn({ transaction_id: 'txn_new' })],
+        modified: [],
+        removed: [],
+        has_more: false,
+        next_cursor: 'cursor_1',
+      },
+    });
+
+    const first = (await syncItem('item_1', { liveBalance: true })) as {
+      added: number;
+      modified: number;
+      removed: number;
+      transactionsError?: { error: string };
+    };
+    expect(first).toMatchObject({ added: 0, modified: 0, removed: 0 });
+    expect(first.transactionsError?.error).toMatch(/account not synced yet/);
+    expect(itemUpdate.mock.calls.some(([arg]) => arg && typeof arg === 'object' && 'data' in arg && 'cursor' in (arg as { data: object }).data)).toBe(false);
+
+    // The next sync: the cursor was never advanced, so Plaid returns the
+    // exact same delta, and this time the account exists.
+    vi.clearAllMocks();
+    itemFindUniqueOrThrow.mockResolvedValue({ id: 'item_1', accessToken: 'enc', cursor: null });
+    accountsBalanceGet.mockResolvedValue({ data: { accounts: [plaidAccount] } });
+    accountFindUnique.mockResolvedValue({ id: 'acc_row_1', balanceUpdatedAt: null });
+    transactionsSync.mockResolvedValue({
+      data: {
+        added: [plaidTxn({ transaction_id: 'txn_new' })],
+        modified: [],
+        removed: [],
+        has_more: false,
+        next_cursor: 'cursor_1',
+      },
+    });
+
+    const second = (await syncItem('item_1', { liveBalance: true })) as {
+      added: number;
+      modified: number;
+      removed: number;
+      transactionsError?: { error: string };
+    };
+    expect(second).toMatchObject({ added: 1, modified: 0, removed: 0 });
+    expect(second.transactionsError).toBeUndefined();
+    expect(itemUpdate).toHaveBeenCalledWith({ where: { id: 'item_1' }, data: { cursor: 'cursor_1' } });
+  });
+});
+
+describe('syncTransactions — only counts what was actually stored', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    itemFindUniqueOrThrow.mockResolvedValue({ id: 'item_1', accessToken: 'enc', cursor: null });
+  });
+
+  it('withholds the cursor and reports transactionsError when any row has no matching account', async () => {
+    accountFindUnique
+      .mockResolvedValueOnce({ id: 'acc_row_1' }) // txn_ok
+      .mockResolvedValueOnce(null); // txn_orphan
+    transactionsSync.mockResolvedValue({
+      data: {
+        added: [plaidTxn({ transaction_id: 'txn_ok' }), plaidTxn({ transaction_id: 'txn_orphan' })],
+        modified: [],
+        removed: [],
+        has_more: false,
+        next_cursor: 'cursor_1',
+      },
+    });
+
+    const { syncTransactions } = await import('./sync.js');
+    const result = (await syncTransactions('item_1')) as {
+      added: number;
+      modified: number;
+      removed: number;
+      transactionsError?: { error: string };
+    };
+
+    expect(result.added).toBe(1); // only the stored one counted
+    expect(result.transactionsError?.error).toContain('1 transaction');
+    expect(itemUpdate).not.toHaveBeenCalled();
+    expect(metaUpsert).not.toHaveBeenCalled();
+  });
 });
