@@ -77,7 +77,7 @@ export async function plaidRoutes(app: FastifyInstance) {
       },
     });
 
-    const result = await syncItem(item.id);
+    const result = await syncItem(item.id, { liveBalance: true });
     return { item_id: item.id, ...result };
   });
 
@@ -93,9 +93,9 @@ export async function plaidRoutes(app: FastifyInstance) {
     return { ok: true, ...result };
   });
 
-  // Manual "refresh now" button.
+  // Manual "refresh now" button — worth the live (billed) balance check.
   app.post('/api/plaid/sync', { preHandler: requireAuth }, async () => {
-    return syncAll();
+    return syncAll({ liveBalance: true });
   });
 
   // List connected institutions.

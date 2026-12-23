@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import Stack from '@mui/material/Stack';
 import Typography from '@mui/material/Typography';
 import Card from '@mui/material/Card';
@@ -6,14 +7,22 @@ import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
 import Chip from '@mui/material/Chip';
 import Divider from '@mui/material/Divider';
-import { useAccounts, useItems, useRemoveItem } from '../lib/queries';
-import { money } from '../lib/api';
+import IconButton from '@mui/material/IconButton';
+import EditIcon from '@mui/icons-material/Edit';
+import DeleteIcon from '@mui/icons-material/Delete';
+import { useAccounts, useDeleteManualAccount, useItems, useManualAccounts, useRemoveItem } from '../lib/queries';
+import { money, type ManualAccount } from '../lib/api';
 import { PlaidLinkButton } from '../components/PlaidLinkButton';
+import { ManualAccountDialog } from '../components/ManualAccountDialog';
 
 export function Accounts() {
   const accounts = useAccounts();
   const items = useItems();
   const removeItem = useRemoveItem();
+  const manualAccounts = useManualAccounts();
+  const deleteManualAccount = useDeleteManualAccount();
+  const [dialogAccount, setDialogAccount] = useState<ManualAccount | undefined>(undefined);
+  const [dialogOpen, setDialogOpen] = useState(false);
 
   return (
     <Stack spacing={3}>
@@ -81,6 +90,63 @@ export function Accounts() {
       {items.data?.items.length === 0 && (
         <Typography color="text.secondary">No banks connected yet.</Typography>
       )}
+
+      <Card>
+        <CardContent>
+          <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 1.5 }}>
+            <Typography variant="h6">Manual accounts</Typography>
+            <Button
+              size="small"
+              onClick={() => {
+                setDialogAccount(undefined);
+                setDialogOpen(true);
+              }}
+            >
+              Add account
+            </Button>
+          </Box>
+          <Stack spacing={1}>
+            {manualAccounts.data?.accounts.map((a) => (
+              <Box key={a.id} sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <Typography variant="body2">
+                  {a.name}{' '}
+                  <Typography component="span" variant="caption" color="text.secondary">
+                    {a.type}
+                    {a.isLiability ? ' · liability' : ''}
+                  </Typography>
+                </Typography>
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
+                  <Typography variant="body2" fontWeight={600}>
+                    {money(a.balanceCents)}
+                  </Typography>
+                  <IconButton
+                    size="small"
+                    onClick={() => {
+                      setDialogAccount(a);
+                      setDialogOpen(true);
+                    }}
+                  >
+                    <EditIcon fontSize="inherit" />
+                  </IconButton>
+                  <IconButton
+                    size="small"
+                    onClick={() => {
+                      if (confirm(`Delete ${a.name}?`)) deleteManualAccount.mutate(a.id);
+                    }}
+                  >
+                    <DeleteIcon fontSize="inherit" />
+                  </IconButton>
+                </Box>
+              </Box>
+            ))}
+            {manualAccounts.data?.accounts.length === 0 && (
+              <Typography color="text.secondary">No manual accounts yet.</Typography>
+            )}
+          </Stack>
+        </CardContent>
+      </Card>
+
+      <ManualAccountDialog open={dialogOpen} onClose={() => setDialogOpen(false)} account={dialogAccount} />
     </Stack>
   );
 }

@@ -3,8 +3,11 @@ import {
   api,
   type Account,
   type AmountBucket,
+  type ManualAccount,
   type PlaidItem,
   type Summary,
+  type SpendingCap,
+  type SpendingCapSettings,
   type Transaction,
 } from './api';
 
@@ -67,6 +70,8 @@ export function useTransactions(params: {
   /** history window, ISO dates (YYYY-MM-DD) — `to` omitted means "through now" */
   from?: string;
   to?: string;
+  /** 'out' = money spent (red), 'in' = money gained (green) */
+  flow?: 'all' | 'out' | 'in';
 }) {
   const search = new URLSearchParams({
     page: String(params.page),
@@ -80,6 +85,7 @@ export function useTransactions(params: {
   if (params.sortField) search.set('sortField', params.sortField);
   if (params.sortOrder) search.set('sortOrder', params.sortOrder);
   if (params.amountBuckets?.length) search.set('amountBuckets', params.amountBuckets.join(','));
+  if (params.flow && params.flow !== 'all') search.set('flow', params.flow);
   return useQuery({
     queryKey: ['transactions', params],
     queryFn: () =>
@@ -151,6 +157,79 @@ export function useSync() {
   return useMutation({
     mutationFn: () => api.post('/api/plaid/sync'),
     onSuccess: () => qc.invalidateQueries(),
+  });
+}
+
+export function useSpendingCap() {
+  return useQuery({
+    queryKey: ['spending-cap'],
+    queryFn: () => api.get<SpendingCap>('/api/spending-cap'),
+  });
+}
+
+export function useUpdateSpendingCap() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (settings: SpendingCapSettings) => api.put<SpendingCapSettings>('/api/settings/spending-cap', settings),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['spending-cap'] }),
+  });
+}
+
+export function useSetReimbursable() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, reimbursable, shareCents }: { id: string; reimbursable: boolean; shareCents?: number }) =>
+      api.patch<{ transaction: Transaction }>(`/api/transactions/${id}/reimbursable`, { reimbursable, shareCents }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['transactions'] });
+      qc.invalidateQueries({ queryKey: ['spending-cap'] });
+      qc.invalidateQueries({ queryKey: ['summary'] });
+    },
+  });
+}
+
+export function useSetCountAsIncome() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, countAsIncome }: { id: string; countAsIncome: boolean }) =>
+      api.patch<{ transaction: Transaction }>(`/api/transactions/${id}/count-as-income`, { countAsIncome }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['transactions'] });
+      qc.invalidateQueries({ queryKey: ['summary'] });
+    },
+  });
+}
+
+export function useManualAccounts() {
+  return useQuery({
+    queryKey: ['manual-accounts'],
+    queryFn: () => api.get<{ accounts: ManualAccount[] }>('/api/manual-accounts'),
+  });
+}
+
+export function useCreateManualAccount() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { name: string; type: string; balanceCents: number; isLiability?: boolean }) =>
+      api.post<{ account: ManualAccount }>('/api/manual-accounts', input),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['manual-accounts'] }),
+  });
+}
+
+export function useUpdateManualAccount() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, ...input }: { id: string; name?: string; type?: string; balanceCents?: number; isLiability?: boolean }) =>
+      api.patch<{ account: ManualAccount }>(`/api/manual-accounts/${id}`, input),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['manual-accounts'] }),
+  });
+}
+
+export function useDeleteManualAccount() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.del(`/api/manual-accounts/${id}`),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['manual-accounts'] }),
   });
 }
 

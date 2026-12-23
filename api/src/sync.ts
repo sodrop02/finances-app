@@ -2,41 +2,73 @@ import type { Transaction as PlaidTransaction, RemovedTransaction } from 'plaid'
 import { prisma } from './db.js';
 import { decrypt } from './crypto.js';
 import { plaid, toMinorUnits } from './plaid.js';
+import { applyCategoryOverride } from './spendingRules.js';
+
+const BALANCE_FRESHNESS_MS = 24 * 60 * 60 * 1000;
+
+/** Whether a sync in `mode` should leave the stored balance alone rather
+ * than overwrite it with what Plaid just returned. A cached sync never
+ * rewrites a balance (live or cached) that was written less than 24h ago —
+ * a cached balance can be older than a live one just fetched, and routine
+ * background syncs shouldn't hammer the row every few hours either. A live
+ * sync always writes: it's the freshest source there is. */
+export function shouldSkipBalanceUpdate(
+  mode: 'live' | 'cached',
+  existingBalanceUpdatedAt: Date | null | undefined,
+  now: Date = new Date(),
+): boolean {
+  if (mode === 'live' || !existingBalanceUpdatedAt) return false;
+  return now.getTime() - existingBalanceUpdatedAt.getTime() < BALANCE_FRESHNESS_MS;
+}
 
 /**
  * Pull the latest account balances for an Item and upsert them.
+ *
+ * `mode: 'live'` uses /accounts/balance/get, which forces a live balance
+ * check with the institution — confirmed to return a materially different,
+ * correct balance where /accounts/get had been serving a stale cached one.
+ * It's billed per call, so it's reserved for "sync now" and newly-linked
+ * banks. `mode: 'cached'` uses /accounts/get (free) for routine background
+ * syncs — see shouldSkipBalanceUpdate above for when that's allowed to
+ * actually write the balance.
  */
-export async function syncAccounts(itemId: string) {
+export async function syncAccounts(itemId: string, mode: 'live' | 'cached') {
   const item = await prisma.item.findUniqueOrThrow({ where: { id: itemId } });
   const accessToken = decrypt(item.accessToken);
 
-  const { data } = await plaid.accountsGet({ access_token: accessToken });
+  const { data } =
+    mode === 'live'
+      ? await plaid.accountsBalanceGet({ access_token: accessToken })
+      : await plaid.accountsGet({ access_token: accessToken });
 
   for (const acc of data.accounts) {
+    const existing = await prisma.account.findUnique({
+      where: { plaidAccountId: acc.account_id },
+      select: { balanceUpdatedAt: true },
+    });
+    const skipBalance = shouldSkipBalanceUpdate(mode, existing?.balanceUpdatedAt);
+    const now = new Date();
+
+    const fields = {
+      name: acc.name,
+      officialName: acc.official_name ?? null,
+      mask: acc.mask ?? null,
+      type: String(acc.type),
+      subtype: acc.subtype ? String(acc.subtype) : null,
+      isoCurrencyCode: acc.balances.iso_currency_code ?? null,
+      ...(skipBalance
+        ? {}
+        : {
+            currentBalance: toMinorUnits(acc.balances.current),
+            availableBalance: toMinorUnits(acc.balances.available),
+            balanceUpdatedAt: now,
+          }),
+    };
+
     await prisma.account.upsert({
       where: { plaidAccountId: acc.account_id },
-      create: {
-        plaidAccountId: acc.account_id,
-        itemId: item.id,
-        name: acc.name,
-        officialName: acc.official_name ?? null,
-        mask: acc.mask ?? null,
-        type: String(acc.type),
-        subtype: acc.subtype ? String(acc.subtype) : null,
-        currentBalance: toMinorUnits(acc.balances.current),
-        availableBalance: toMinorUnits(acc.balances.available),
-        isoCurrencyCode: acc.balances.iso_currency_code ?? null,
-      },
-      update: {
-        name: acc.name,
-        officialName: acc.official_name ?? null,
-        mask: acc.mask ?? null,
-        type: String(acc.type),
-        subtype: acc.subtype ? String(acc.subtype) : null,
-        currentBalance: toMinorUnits(acc.balances.current),
-        availableBalance: toMinorUnits(acc.balances.available),
-        isoCurrencyCode: acc.balances.iso_currency_code ?? null,
-      },
+      create: { plaidAccountId: acc.account_id, itemId: item.id, ...fields },
+      update: fields,
     });
   }
 }
@@ -46,7 +78,7 @@ async function accountRowId(plaidAccountId: string, itemId: string): Promise<str
   return acc?.id ?? null;
 }
 
-async function upsertTransaction(txn: PlaidTransaction, itemId: string) {
+export async function upsertTransaction(txn: PlaidTransaction, itemId: string) {
   const accId = await accountRowId(txn.account_id, itemId);
   if (!accId) return; // account not seen yet; syncAccounts runs first so this is rare
 
@@ -59,15 +91,30 @@ async function upsertTransaction(txn: PlaidTransaction, itemId: string) {
     authorizedDate: txn.authorized_date ? new Date(txn.authorized_date) : null,
     name: txn.name,
     merchantName: txn.merchant_name ?? null,
-    category: txn.personal_finance_category?.primary ?? null,
+    category: applyCategoryOverride(txn.name, txn.personal_finance_category?.primary ?? null),
     categoryDetailed: txn.personal_finance_category?.detailed ?? null,
     paymentChannel: txn.payment_channel ?? null,
     pending: txn.pending,
   };
 
+  // When a pending charge posts, Plaid gives it a brand-new transaction_id
+  // and points back to the pending one via pending_transaction_id — the old
+  // pending row is deleted once Plaid reports it in `removed`. Carry the
+  // user's choices on that row forward onto the new one, but only on
+  // *create*: if the posted row already exists (e.g. it's synced again),
+  // never overwrite choices already made on it directly.
+  let carried: Partial<{ reimbursable: boolean; reimbursableShareCents: number; countAsIncome: boolean }> = {};
+  if (txn.pending_transaction_id) {
+    const pendingRow = await prisma.transaction.findUnique({
+      where: { plaidTxnId: txn.pending_transaction_id },
+      select: { reimbursable: true, reimbursableShareCents: true, countAsIncome: true },
+    });
+    if (pendingRow) carried = pendingRow;
+  }
+
   await prisma.transaction.upsert({
     where: { plaidTxnId: txn.transaction_id },
-    create: { plaidTxnId: txn.transaction_id, ...data },
+    create: { plaidTxnId: txn.transaction_id, ...data, ...carried },
     update: data,
   });
 }
@@ -121,9 +168,25 @@ export async function syncTransactions(itemId: string) {
   return { added: added.length, modified: modified.length, removed: removed.length };
 }
 
-export async function syncItem(itemId: string) {
-  await syncAccounts(itemId);
-  return syncTransactions(itemId);
+/**
+ * Sync one Item's accounts (balance check) and transactions. A failed
+ * balance check is reported but never blocks the transactions sync that
+ * follows — losing a balance refresh is much less costly than silently
+ * falling behind on transactions. `liveBalance: true` is for "sync now" and
+ * newly-linked banks; omit it for routine/background syncs.
+ */
+export async function syncItem(itemId: string, options: { liveBalance?: boolean } = {}) {
+  let balanceError: { error: string; error_code?: string; error_type?: string } | undefined;
+  try {
+    await syncAccounts(itemId, options.liveBalance ? 'live' : 'cached');
+  } catch (err) {
+    balanceError = describeError(err);
+    if (balanceError.error_code === 'ITEM_LOGIN_REQUIRED') {
+      await prisma.item.update({ where: { id: itemId }, data: { status: 'login_required' } });
+    }
+  }
+  const result = await syncTransactions(itemId);
+  return balanceError ? { ...result, balanceError } : result;
 }
 
 interface PlaidErrorBody {
@@ -145,12 +208,12 @@ function describeError(err: unknown): { error: string; error_code?: string; erro
   return { error: (err as Error).message };
 }
 
-export async function syncAll() {
+export async function syncAll(options: { liveBalance?: boolean } = {}) {
   const items = await prisma.item.findMany({ where: { status: 'active' } });
   const results: Record<string, unknown> = {};
   for (const item of items) {
     try {
-      results[item.id] = await syncItem(item.id);
+      results[item.id] = await syncItem(item.id, options);
     } catch (err) {
       const described = describeError(err);
       results[item.id] = described;

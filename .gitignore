@@ -13,7 +13,9 @@ build/
 # sqlite
 *.db
 *.db-journal
+*.db.backup-*
 api/prisma/dev.db*
+api/prisma/prisma/
 
 # misc
 .vite/

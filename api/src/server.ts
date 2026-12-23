@@ -6,6 +6,8 @@ import { authRoutes } from './routes/auth.js';
 import { plaidRoutes } from './routes/plaid.js';
 import { accountRoutes } from './routes/accounts.js';
 import { transactionRoutes } from './routes/transactions.js';
+import { spendingCapRoutes } from './routes/spendingCap.js';
+import { manualAccountRoutes } from './routes/manualAccounts.js';
 import { syncAll } from './sync.js';
 
 const app = Fastify({
@@ -71,6 +73,8 @@ await app.register(authRoutes);
 await app.register(plaidRoutes);
 await app.register(accountRoutes);
 await app.register(transactionRoutes);
+await app.register(spendingCapRoutes);
+await app.register(manualAccountRoutes);
 
 app.get('/api/health', async () => ({ ok: true }));
 
