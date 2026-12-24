@@ -24,10 +24,14 @@ const COLORS = {
 const BAR_AREA = 64; // px height of the plot band
 
 /**
- * Distribution of outflow transactions (pending or posted) by amount range,
- * over whatever filters the transaction list is currently using.
+ * Distribution of real spending (pending or posted, per isSpendingRow —
+ * excludes card bill payments, transfers between the user's own accounts,
+ * etc., so nothing double-counts) by amount range, over whatever filters the
+ * transaction list is currently using.
  *  - blue bar  = number of transactions in the range
- *  - green bar = total dollars in the range
+ *  - green bar = total dollars in the range (a reimbursable row only counts
+ *    its "my share" toward this total, though it still lands in the range
+ *    for its full amount)
  * Clicking a column toggles that range into/out of the selection (multiple
  * ranges can be active at once); selected columns keep full color, the rest
  * dim. The summary line above sums only the selected ranges when any are
@@ -70,7 +74,7 @@ export function AmountBuckets({
     <Paper variant="outlined" sx={{ p: 2 }}>
       <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
         <Typography variant="overline" color="text.secondary">
-          Transactions by amount
+          Spending by amount
         </Typography>
         {hasSelection && (
           <Link component="button" variant="caption" underline="hover" onClick={onClear}>

@@ -73,6 +73,10 @@ export interface Transaction {
   // spendingRules so the frontend doesn't duplicate those rules.
   canCountAsIncome: boolean;
   canBeReimbursable: boolean;
+  // Whether this row counts as real spending (matches the "Spending by
+  // amount" chart); notCountedReason explains why not, e.g. "Card payment".
+  countsAsSpending: boolean;
+  notCountedReason: string | null;
   account: { name: string; mask: string | null };
 }
 

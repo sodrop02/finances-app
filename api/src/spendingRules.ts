@@ -36,25 +36,29 @@ export const RENT_CHARGE_NAME = 'Bilt Housing Payment';
 // observed case of a genuine two-sided self-transfer to calibrate a
 // category-based rule against, so one isn't guessed at here — add specific
 // merchant names below if a real one shows up.
-export const EXCLUDED_NAMES = new Set([
-  RENT_CHARGE_NAME,
+// Paying a tracked credit card's bill from a tracked bank account, and the
+// matching receiving leg on the card itself. Without these, a bill payment
+// double-counts as spend: once as the lump sum leaving the bank account,
+// and again as the card's own itemized purchases it paid for.
+const CARD_PAYMENT_NAMES = new Set([
   'Payment - Bilt Housing',
   'Payment',
   'Autopay Payment',
-
-  // Paying a tracked credit card's bill from a tracked bank account, and the
-  // matching receiving leg on the card itself. Without these, a bill payment
-  // double-counts as spend: once as the lump sum leaving the bank account,
-  // and again as the card's own itemized purchases it paid for.
   'BILT CARD', // SoFi -> Bilt card
   'WF Credit Card', // SoFi -> Wells Fargo card
   'CAPITAL ONE', // SoFi -> Capital One card
   'AUTOMATIC PAYMENT - THANK YOU', // Wells Fargo card's side of the above
   'CAPITAL ONE AUTOPAY PYMT', // Capital One card's side of the above
+]);
 
+// Moving money to a named savings vault/brokerage that doesn't match the
+// generic "To/From Savings/Checking" shape below (isInternalTransferName).
+const OTHER_TRANSFER_NAMES = new Set([
   'To Emergency Fund Vault',
   'FID BKG SVC LLC', // SoFi -> Fidelity
 ]);
+
+export const EXCLUDED_NAMES = new Set([RENT_CHARGE_NAME, ...CARD_PAYMENT_NAMES, ...OTHER_TRANSFER_NAMES]);
 
 // Moving money between two of the user's own tracked savings/checking
 // accounts — not spend (and, on the receiving side, not income either).
@@ -116,6 +120,38 @@ export function roommatePaymentName(roommateName: string): string {
 
 function isRoommatePayment(name: string, roommateName: string | undefined): boolean {
   return roommateName !== undefined && name === roommatePaymentName(roommateName);
+}
+
+/** Why a row doesn't count as real spending (for the "Transactions by
+ * amount" chart/list and, below, summarize()'s purchase branch) — null if it
+ * does count. Rent counts despite being in EXCLUDED_NAMES: the spending cap
+ * excludes it outright (see isExcludedFromSpend), but the dashboard and this
+ * chart both treat it as real spend. Only meaningful for amount > 0 rows;
+ * callers check that separately (isSpendingRow below) since an inflow was
+ * never "spending" in the first place and isn't worth labeling as excluded
+ * spend. */
+export function spendingExclusionReason(
+  row: { name: string; accountType: string },
+  roommateName: string | undefined,
+): string | null {
+  if (row.name === RENT_CHARGE_NAME) return null;
+  if (row.accountType === 'investment') return 'Investment account';
+  if (CARD_PAYMENT_NAMES.has(row.name)) return 'Card payment';
+  if (OTHER_TRANSFER_NAMES.has(row.name) || isInternalTransferName(row.name)) {
+    return 'Transfer between your accounts';
+  }
+  if (isRoommatePayment(row.name, roommateName)) return 'Payment to your roommate';
+  return null;
+}
+
+/** Whether a row counts as real spending — a purchase (amount > 0) with no
+ * spendingExclusionReason. Shared by the "Transactions by amount" chart/list
+ * and summarize()'s purchase branch below, so both always agree. */
+export function isSpendingRow(
+  row: { name: string; amount: number; accountType: string },
+  roommateName: string | undefined,
+): boolean {
+  return row.amount > 0 && spendingExclusionReason(row, roommateName) === null;
 }
 
 /** Whether the "count as income" override has any effect on a row — used by
@@ -235,7 +271,7 @@ export function summarize(
     }
     if (EXCLUDED_NAMES.has(row.name) || isInternalTransferName(row.name)) continue;
 
-    if (row.amount > 0) {
+    if (isSpendingRow(row, roommateName)) {
       const contribution = spendContribution(row);
       if (row.accountType === 'credit') cardSpent += contribution;
       else nonCardSpending += contribution;
