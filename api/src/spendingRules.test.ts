@@ -12,6 +12,8 @@ import {
   roommatePaymentName,
   summarize,
   appliesIncomeOverride,
+  isSpendingRow,
+  spendingExclusionReason,
   type SpendRow,
   type SummaryRow,
 } from './spendingRules.js';
@@ -415,6 +417,39 @@ describe('appliesIncomeOverride', () => {
     expect(
       appliesIncomeOverride({ name: 'Bilt Housing Payment', amount: -315000, accountType: 'credit' }, ROOMMATE),
     ).toBe(false);
+  });
+});
+
+describe('isSpendingRow — "Spending by amount" chart/list', () => {
+  it('counts a rent charge plus the card payment that pays it off exactly once (the charge, not the payment)', () => {
+    const rentCharge = inc({ name: 'Bilt Housing Payment', amount: 315000, accountType: 'credit' });
+    const cardPayment = inc({ name: 'BILT CARD', amount: 316000, accountType: 'depository' });
+    const rows = [rentCharge, cardPayment];
+    const spendingCount = rows.filter((r) => isSpendingRow(r, ROOMMATE)).length;
+    expect(spendingCount).toBe(1);
+    expect(isSpendingRow(rentCharge, ROOMMATE)).toBe(true);
+    expect(isSpendingRow(cardPayment, ROOMMATE)).toBe(false);
+    expect(spendingExclusionReason(cardPayment, ROOMMATE)).toBe('Card payment');
+  });
+
+  it('never counts an internal transfer between the user\'s own accounts', () => {
+    const toSavings = inc({ name: 'To Savings • 1234', amount: 20000, accountType: 'depository' });
+    const fromChecking = inc({ name: 'From Checking - 5678', amount: 9900, accountType: 'depository' });
+    const rows = [toSavings, fromChecking];
+    expect(rows.filter((r) => isSpendingRow(r, ROOMMATE)).length).toBe(0);
+    expect(spendingExclusionReason(toSavings, ROOMMATE)).toBe('Transfer between your accounts');
+  });
+
+  it('counts an ordinary purchase', () => {
+    expect(isSpendingRow(inc({ name: 'Coffee Shop', amount: 500 }), ROOMMATE)).toBe(true);
+  });
+
+  it('never counts an inflow (amount <= 0), with no exclusion reason surfaced', () => {
+    expect(isSpendingRow(inc({ name: 'Store', amount: -3000, accountType: 'credit' }), ROOMMATE)).toBe(false);
+  });
+
+  it('never counts investment-account activity', () => {
+    expect(isSpendingRow(inc({ name: 'Buy VTSAX', amount: 20000, accountType: 'investment' }), ROOMMATE)).toBe(false);
   });
 });
 

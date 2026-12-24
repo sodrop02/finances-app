@@ -15,11 +15,13 @@ import { useHistoryRange } from '../lib/historyRange';
 import { AmountBuckets, type BucketSelection } from '../components/AmountBuckets';
 import { AccountSelect, ALL_ACCOUNTS, accountFilterParams, type AccountFilter } from '../components/AccountSelect';
 
-// Only a purchase can be reimbursable (a refund can't be "paid back") —
-// `canBeReimbursable` is computed server-side so this rule lives in one place.
+// Only a purchase that counts as real spending can be reimbursable (a
+// refund can't be "paid back", and a card payment/transfer was never
+// "spending" in the first place) — `countsAsSpending` is computed
+// server-side so this rule lives in one place.
 function ReimbursableCell({ row }: { row: Transaction }) {
   const setReimbursable = useSetReimbursable();
-  if (!row.canBeReimbursable) return null;
+  if (!row.countsAsSpending) return null;
   return (
     <Tooltip title="Friends are paying me back">
       <Checkbox
@@ -69,7 +71,7 @@ function ShareCell({ row }: { row: Transaction }) {
     }
   };
 
-  if (!row.canBeReimbursable) return null;
+  if (!row.countsAsSpending) return null;
 
   return (
     <TextField
@@ -99,8 +101,17 @@ const columns: GridColDef[] = [
     field: 'category',
     headerName: 'Category',
     width: 170,
-    renderCell: (params) =>
-      params.value ? <Chip size="small" label={params.value} variant="outlined" /> : null,
+    renderCell: (params) => {
+      const row = params.row as Transaction;
+      if (row.amount > 0 && !row.countsAsSpending) {
+        return (
+          <Tooltip title={row.notCountedReason ?? 'Not counted'}>
+            <Chip size="small" label="Not counted" variant="outlined" sx={{ opacity: 0.7 }} />
+          </Tooltip>
+        );
+      }
+      return params.value ? <Chip size="small" label={params.value} variant="outlined" /> : null;
+    },
   },
   {
     field: 'account',
@@ -254,9 +265,15 @@ export function Transactions() {
           }}
           disableRowSelectionOnClick
           density="compact"
+          getRowClassName={(params) =>
+            (params.row as Transaction).amount > 0 && !(params.row as Transaction).countsAsSpending
+              ? 'not-counted-row'
+              : ''
+          }
           sx={{
             '& .outflow': { color: 'error.main' },
             '& .inflow': { color: 'success.main' },
+            '& .not-counted-row': { opacity: 0.55 },
           }}
         />
       </div>

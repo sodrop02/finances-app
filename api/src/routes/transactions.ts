@@ -3,7 +3,13 @@ import { z } from 'zod';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '../db.js';
 import { requireAuth } from '../auth.js';
-import { summarize, appliesIncomeOverride } from '../spendingRules.js';
+import {
+  summarize,
+  appliesIncomeOverride,
+  isSpendingRow,
+  spendingExclusionReason,
+  spendContribution,
+} from '../spendingRules.js';
 import { env } from '../env.js';
 
 // Amount-range buckets for the spending-distribution summary, in dollars.
@@ -33,6 +39,11 @@ const listFilters = z.object({
   flow: z.enum(['all', 'out', 'in']).default('all'),
 });
 
+// Structural filters only — date range, account/institution, search text.
+// Flow and amountBuckets are applied in JS (see applyListFilters below)
+// because "only show rows that count as spending" needs isSpendingRow,
+// which depends on the account's type and the roommate's name, not just the
+// row itself.
 function buildWhere(q: z.infer<typeof listFilters>): Prisma.TransactionWhereInput {
   const where: Prisma.TransactionWhereInput = {};
   if (q.accountId) where.accountId = q.accountId;
@@ -44,18 +55,46 @@ function buildWhere(q: z.infer<typeof listFilters>): Prisma.TransactionWhereInpu
       ...(q.to ? { lte: new Date(q.to) } : {}),
     };
   }
-  if (q.flow === 'out') where.amount = { gt: 0 };
-  else if (q.flow === 'in') where.amount = { lt: 0 };
-  if (q.amountBuckets) {
-    const mins = new Set(q.amountBuckets.split(',').map(Number));
+  return where;
+}
+
+function matchesAnyBucket(amountCents: number, buckets: readonly { min: number; max: number | null }[]): boolean {
+  return buckets.some((b) => amountCents > b.min * 100 && (b.max === null || amountCents <= b.max * 100));
+}
+
+interface AnnotatedRow {
+  name: string;
+  amount: number;
+  account: { type: string };
+  countsAsSpending: boolean;
+}
+
+// The "Spent" filter and the amount-range filter both only show rows that
+// count as spending, so the transaction list always matches the "Spending by
+// amount" chart. With "all" flow and no range selected, every structurally
+// matching row is kept (non-spending ones are just dimmed by the frontend
+// via countsAsSpending/notCountedReason).
+function applyListFilters<T extends AnnotatedRow>(
+  rows: T[],
+  flow: 'all' | 'out' | 'in',
+  amountBuckets: string | undefined,
+): T[] {
+  let result = rows;
+  if (flow === 'out') result = result.filter((r) => r.amount > 0);
+  else if (flow === 'in') result = result.filter((r) => r.amount < 0);
+
+  let bucketsSelected = false;
+  if (amountBuckets) {
+    const mins = new Set(amountBuckets.split(',').map(Number));
     const selected = AMOUNT_BUCKETS.filter((b) => mins.has(b.min));
     if (selected.length) {
-      where.OR = selected.map((b) => ({
-        amount: { gt: b.min * 100, ...(b.max !== null ? { lte: b.max * 100 } : {}) },
-      }));
+      bucketsSelected = true;
+      result = result.filter((r) => matchesAnyBucket(r.amount, selected));
     }
   }
-  return where;
+
+  if (flow === 'out' || bucketsSelected) result = result.filter((r) => r.countsAsSpending);
+  return result;
 }
 
 export async function transactionRoutes(app: FastifyInstance) {
@@ -71,62 +110,98 @@ export async function transactionRoutes(app: FastifyInstance) {
 
     const where = buildWhere(q);
 
-    const orderBy: Prisma.TransactionOrderByWithRelationInput =
-      q.sortField === 'account'
-        ? { account: { name: q.sortOrder } }
-        : { [q.sortField]: q.sortOrder };
-
-    const [rows, total] = await Promise.all([
-      prisma.transaction.findMany({
-        where,
-        // secondary sort by date keeps paging stable when the primary field has ties
-        orderBy: q.sortField === 'date' ? orderBy : [orderBy, { date: 'desc' }],
-        skip: q.page * q.pageSize,
-        take: q.pageSize,
-        include: { account: { select: { name: true, mask: true, type: true } } },
-      }),
-      prisma.transaction.count({ where }),
-    ]);
+    const matching = await prisma.transaction.findMany({
+      where,
+      include: { account: { select: { name: true, mask: true, type: true } } },
+    });
 
     // Whether the "count as income" and "reimbursable" toggles have any
-    // effect on each row — computed here so the frontend doesn't have to
-    // duplicate spendingRules' carve-outs just to decide what to show.
-    const annotated = rows.map((r) => ({
-      ...r,
-      canCountAsIncome: appliesIncomeOverride({ name: r.name, amount: r.amount, accountType: r.account.type }, env.ROOMMATE_NAME),
-      canBeReimbursable: r.amount > 0,
-    }));
+    // effect on each row, and whether it counts as real spending (and why
+    // not, for the dimmed "Not counted" rows) — computed here so the
+    // frontend doesn't have to duplicate spendingRules' carve-outs.
+    const annotated = matching.map((r) => {
+      const base = { name: r.name, amount: r.amount, accountType: r.account.type };
+      return {
+        ...r,
+        canCountAsIncome: appliesIncomeOverride(base, env.ROOMMATE_NAME),
+        canBeReimbursable: r.amount > 0,
+        countsAsSpending: isSpendingRow(base, env.ROOMMATE_NAME),
+        notCountedReason: r.amount > 0 ? spendingExclusionReason(base, env.ROOMMATE_NAME) : null,
+      };
+    });
 
-    return { rows: annotated, total, page: q.page, pageSize: q.pageSize };
+    const filtered = applyListFilters(annotated, q.flow, q.amountBuckets);
+
+    const dir = q.sortOrder === 'desc' ? -1 : 1;
+    filtered.sort((a, b) => {
+      let primary: number;
+      switch (q.sortField) {
+        case 'date':
+          primary = a.date.getTime() - b.date.getTime();
+          break;
+        case 'name':
+          primary = a.name.localeCompare(b.name);
+          break;
+        case 'amount':
+          primary = a.amount - b.amount;
+          break;
+        case 'category':
+          primary = (a.category ?? '').localeCompare(b.category ?? '');
+          break;
+        case 'pending':
+          primary = Number(a.pending) - Number(b.pending);
+          break;
+        case 'account':
+          primary = a.account.name.localeCompare(b.account.name);
+          break;
+      }
+      primary *= dir;
+      if (primary !== 0) return primary;
+      // secondary sort by date (desc) keeps paging stable when the primary field has ties
+      return q.sortField === 'date' ? 0 : b.date.getTime() - a.date.getTime();
+    });
+
+    const total = filtered.length;
+    const rows = filtered.slice(q.page * q.pageSize, q.page * q.pageSize + q.pageSize);
+
+    return { rows, total, page: q.page, pageSize: q.pageSize };
   });
 
   // Count + total per amount range, over whatever the transaction list is
-  // currently filtered to (same accountId/search/from/to). Outflows only
-  // (amount > 0, Plaid's "money left the account" convention), matching the
-  // semantics of /api/summary. Includes pending rows, same as the list itself
-  // — these two used to disagree (pending: false here but not there), which
-  // showed up as the bucket total silently lagging the list's row count.
+  // currently filtered to (same accountId/search/from/to). Only rows that
+  // count as real spending (isSpendingRow — matches summarize()'s purchase
+  // branch), so a card bill payment or an internal transfer never shows up
+  // alongside the charge it's paying off. A reimbursable row's bucket
+  // placement still uses its full amount, but its contribution to the
+  // bucket's dollar total is only "my share" (spendContribution). Includes
+  // pending rows, same as the list itself — these two used to disagree
+  // (pending: false here but not there), which showed up as the bucket total
+  // silently lagging the list's row count.
   app.get('/api/transactions/buckets', { preHandler: requireAuth }, async (request) => {
     const q = listFilters.parse(request.query);
     const where = buildWhere(q);
 
-    const buckets = await Promise.all(
-      AMOUNT_BUCKETS.map(async (b) => {
-        const bucketWhere: Prisma.TransactionWhereInput = {
-          ...where,
-          amount: {
-            gt: b.min * 100,
-            ...(b.max !== null ? { lte: b.max * 100 } : {}),
-          },
-        };
-        const agg = await prisma.transaction.aggregate({
-          where: bucketWhere,
-          _count: true,
-          _sum: { amount: true },
-        });
-        return { label: b.label, min: b.min, max: b.max, count: agg._count, total: agg._sum.amount ?? 0 };
-      }),
+    const matching = await prisma.transaction.findMany({
+      where,
+      select: {
+        name: true,
+        category: true,
+        amount: true,
+        reimbursable: true,
+        reimbursableShareCents: true,
+        account: { select: { type: true } },
+      },
+    });
+
+    const spendingRows = matching.filter((r) =>
+      isSpendingRow({ name: r.name, amount: r.amount, accountType: r.account.type }, env.ROOMMATE_NAME),
     );
+
+    const buckets = AMOUNT_BUCKETS.map((b) => {
+      const inBucket = spendingRows.filter((r) => matchesAnyBucket(r.amount, [b]));
+      const total = inBucket.reduce((sum, r) => sum + spendContribution(r), 0);
+      return { label: b.label, min: b.min, max: b.max, count: inBucket.length, total };
+    });
 
     return { buckets };
   });
